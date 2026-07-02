@@ -4,11 +4,19 @@
 //! No CSV/dataframe crates used — this is a small dedicated parser for
 //! the dataset's known shape: a header row, then rows of
 //! `id, diagnosis(M/B), 30 numeric feature columns`.
+//!
+//! The dataset source can be either a local file path or an HTTP(S) URL.
+//! URLs are downloaded once and cached under `data/` so subsequent runs
+//! don't hit the network again.
 
 use crate::matrix::Matrix;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::Path;
 
 pub struct Dataset {
     /// Standardized features, shape (n_features, n_samples)
@@ -16,6 +24,101 @@ pub struct Dataset {
     /// Labels (1.0 = malignant, 0.0 = benign), shape (1, n_samples)
     pub targets: Matrix,
 }
+
+pub struct TrainTestSplit {
+    pub train: Dataset,
+    pub test: Dataset,
+}
+
+// ============================================================
+// Remote dataset support
+// ============================================================
+
+/// Returns true if `source` looks like an HTTP(S) URL rather than a local path.
+fn is_url(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Derives a stable local cache filename for a given URL, placed under `data/`.
+/// Prefers the URL's final path segment (e.g. "wdbc.csv") if it looks like a
+/// real filename; otherwise falls back to a hash of the URL.
+fn cache_path_for_url(url: &str) -> String {
+    let candidate = url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && s.contains('.'))
+        .map(|s| s.to_string());
+
+    let filename = candidate.unwrap_or_else(|| {
+        let mut hasher = DefaultHasher::new();
+        url.hash(&mut hasher);
+        format!("dataset_{:x}.csv", hasher.finish())
+    });
+
+    format!("data/{}", filename)
+}
+
+/// Downloads `url` and returns the response body as a String.
+/// Fails loudly with a descriptive panic on network errors, non-2xx
+/// responses, or non-UTF8 bodies — matching this module's existing
+/// "fail fast with context" convention.
+fn download_text(url: &str) -> String {
+    let response = ureq::get(url)
+        .call()
+        .unwrap_or_else(|e| panic!("Failed to fetch dataset from '{}': {}", url, e));
+
+    response
+        .into_string()
+        .unwrap_or_else(|e| panic!("Failed to read response body from '{}' as UTF-8: {}", url, e))
+}
+
+/// Ensures `source` is available as a local file, downloading and caching
+/// it under `data/` first if it's a URL. Returns the local path to read from.
+/// If a cached copy already exists, the network is skipped entirely.
+fn resolve_source(source: &str) -> String {
+    if !is_url(source) {
+        return source.to_string();
+    }
+
+    let cache_path = cache_path_for_url(source);
+
+    if Path::new(&cache_path).exists() {
+        println!("Using cached dataset at '{}'", cache_path);
+        return cache_path;
+    }
+
+    println!("Downloading dataset from '{}'...", source);
+    let body = download_text(source);
+
+    if let Some(parent) = Path::new(&cache_path).parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| {
+            panic!("Failed to create cache directory '{}': {}", parent.display(), e)
+        });
+    }
+
+    let mut file = fs::File::create(&cache_path)
+        .unwrap_or_else(|e| panic!("Failed to create cache file '{}': {}", cache_path, e));
+    file.write_all(body.as_bytes())
+        .unwrap_or_else(|e| panic!("Failed to write cache file '{}': {}", cache_path, e));
+
+    println!("Cached dataset to '{}'", cache_path);
+    cache_path
+}
+
+/// Deletes the cached local copy of a URL-sourced dataset, forcing the
+/// next `load_wdbc_train_test` call for that URL to re-download it.
+// pub fn clear_dataset_cache(url: &str) {
+//     let cache_path = cache_path_for_url(url);
+//     if Path::new(&cache_path).exists() {
+//         fs::remove_file(&cache_path)
+//             .unwrap_or_else(|e| panic!("Failed to remove cache file '{}': {}", cache_path, e));
+//         println!("Removed cached dataset '{}'", cache_path);
+//     }
+// }
+
+// ============================================================
+// Parsing / preprocessing (unchanged from before)
+// ============================================================
 
 /// Load the WDBC CSV file, drop the `id` column, encode `diagnosis`
 /// (M -> 1.0, B -> 0.0), and return raw (unnormalized) feature rows
@@ -113,13 +216,13 @@ fn rows_to_matrix(rows: &[Vec<f64>]) -> Matrix {
 /// Loads the WDBC dataset, shuffles it, splits into train/test sets,
 /// and standardizes features using statistics computed from the
 /// training split only (avoids test-set leakage).
-pub struct TrainTestSplit {
-    pub train: Dataset,
-    pub test: Dataset,
-}
-
-pub fn load_wdbc_train_test(path: &str, test_fraction: f64, seed_shuffle: bool) -> TrainTestSplit {
-    let (mut rows, mut labels) = load_raw(path);
+///
+/// `source` may be either a local file path (e.g. "data/wdbc.csv") or an
+/// HTTP(S) URL (e.g. "https://example.com/wdbc.csv"). URL sources are
+/// downloaded once and cached under `data/` for subsequent runs.
+pub fn load_wdbc_train_test(source: &str, test_fraction: f64, seed_shuffle: bool) -> TrainTestSplit {
+    let local_path = resolve_source(source);
+    let (mut rows, mut labels) = load_raw(&local_path);
 
     // Shuffle rows+labels together (Fisher-Yates via rand's slice shuffle on indices).
     let mut indices: Vec<usize> = (0..rows.len()).collect();

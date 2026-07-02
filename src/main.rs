@@ -1,6 +1,6 @@
 mod data;
 mod matrix;
-mod tests;  // <-- add this
+mod tests; 
 
 use matrix::Matrix;
 use rand::Rng;
@@ -333,8 +333,23 @@ fn main() {
     regression_demo();
 }
 
+use std::fs;
+
 fn breast_cancer_demo() {
-    let split = data::load_wdbc_train_test("data/wdbc.csv", 0.2, true);
+    let url = "https://github.com/sharmaroshan/Breast-Cancer-Wisconsin/raw/refs/heads/master/wisconsin.csv";
+    // let cache_path = "data/";  // Adjust if your cache name is different
+
+    // === Automatic cleanup of previous cache ===
+    if std::path::Path::new("data").exists() {
+        println!("🧹 Cleaning previous data cache...");
+        let _ = fs::remove_dir_all("data");  // Delete entire data folder safely
+    }
+
+    // Create fresh data directory
+    fs::create_dir_all("data").expect("Failed to create data directory");
+
+    // Now load (it will download and cache fresh)
+    let split = data::load_wdbc_train_test(url, 0.2, true);
 
     println!(
         "Loaded {} train samples, {} test samples, {} features",
@@ -367,6 +382,7 @@ fn breast_cancer_demo() {
         test_metrics.tp, test_metrics.fp, test_metrics.tn, test_metrics.fn_
     );
 }
+
 
 fn classification_demo() {
     let inputs = Matrix::new(
